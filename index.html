@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CSV抽出</title>
+
+  <!-- PWA -->
+  <meta name="theme-color" content="#000000" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+
+  <style>
+    :root{
+      --neon: #7fff00;
+      --bg: #000000;
+      --panel: #050505;
+      --border: rgba(127,255,0,0.45);
+      --border-strong: rgba(127,255,0,0.9);
+      --text: var(--neon);
+      --muted: rgba(127,255,0,0.7);
+      --shadow: 0 0 24px rgba(127,255,0,0.12);
+    }
+    *{ box-sizing: border-box; }
+    body{
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      margin: 24px;
+      background: var(--bg);
+      color: var(--text);
+    }
+    h1{
+      margin: 0 0 14px 0;
+      font-size: 20px;
+      letter-spacing: 0.2px;
+    }
+    .drop{
+      border: 2px dashed var(--border);
+      border-radius: 14px;
+      padding: 28px 18px;
+      text-align: center;
+      user-select: none;
+      background: linear-gradient(180deg, rgba(127,255,0,0.04), rgba(127,255,0,0.01));
+      box-shadow: var(--shadow);
+      cursor: pointer;
+    }
+    .drop.dragover{
+      border-color: var(--border-strong);
+      box-shadow: 0 0 34px rgba(127,255,0,0.18);
+      background: rgba(127,255,0,0.05);
+    }
+    .small{
+      margin-top: 8px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    .row{
+      display: flex;
+      gap: 12px;
+      margin-top: 14px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    button{
+      padding: 10px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: rgba(0,0,0,0.6);
+      color: var(--text);
+      cursor: pointer;
+      box-shadow: 0 0 14px rgba(127,255,0,0.08);
+    }
+    button:hover{
+      border-color: var(--border-strong);
+      box-shadow: 0 0 18px rgba(127,255,0,0.14);
+    }
+    button:disabled{
+      opacity: .45;
+      cursor: not-allowed;
+      box-shadow: none;
+    }
+    textarea{
+      width: 100%;
+      height: 280px;
+      margin-top: 12px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      padding: 12px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      box-shadow: var(--shadow);
+      outline: none;
+    }
+    textarea:focus{
+      border-color: var(--border-strong);
+      box-shadow: 0 0 26px rgba(127,255,0,0.18);
+    }
+    .msg{
+      margin-top: 10px;
+      white-space: pre-wrap;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .badge{
+      display:inline-block;
+      padding: 2px 8px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      font-size: 12px;
+      color: var(--muted);
+      margin-left: 8px;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>
+    CSV抽出
+  </h1>
+
+  <div id="drop" class="drop">
+    ここにCSVをドロップ（またはクリックして選択）
+    <input id="file" type="file" accept=".csv,text/csv" hidden />
+  </div>
+
+  <div class="row">
+    <button id="clearBtn">クリア</button>
+    <button id="copyBtn" disabled>コピー</button>
+  </div>
+
+  <textarea id="out" placeholder="抽出データ"></textarea>
+  <div id="msg" class="msg"></div>
+
+<script>
+  const drop = document.getElementById('drop');
+  const fileInput = document.getElementById('file');
+  const out = document.getElementById('out');
+  const msg = document.getElementById('msg');
+  const copyBtn = document.getElementById('copyBtn');
+  const clearBtn = document.getElementById('clearBtn');
+  const offlineBadge = document.getElementById('offlineBadge');
+
+  // 追加されたデータセット（各セットは [ [a,b], [a,b], ... ] ）
+  const datasets = [];
+  let lastInfo = '';
+
+  // -------- UI --------
+  drop.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', () => {
+    const f = fileInput.files?.[0];
+    if (f) handleFile(f, true);
+  });
+
+  ['dragenter','dragover'].forEach(ev => drop.addEventListener(ev, e => {
+    e.preventDefault(); e.stopPropagation();
+    drop.classList.add('dragover');
+  }));
+  ['dragleave','drop'].forEach(ev => drop.addEventListener(ev, e => {
+    e.preventDefault(); e.stopPropagation();
+    drop.classList.remove('dragover');
+  }));
+
+  drop.addEventListener('drop', e => {
+    const f = e.dataTransfer.files?.[0];
+    if (f) handleFile(f, true);
+  });
+
+  clearBtn.addEventListener('click', () => {
+    datasets.length = 0;
+    lastInfo = '';
+    out.value = '';
+    msg.textContent = '';
+    copyBtn.disabled = true;
+    fileInput.value = '';
+  });
+
+  // -------- Encoding decode (UTF-8 -> Shift_JIS fallback) --------
+  function decodeWithFallback(arrayBuffer) {
+    const u8 = new Uint8Array(arrayBuffer);
+
+    const hasUTF8BOM = u8.length >= 3 && u8[0] === 0xEF && u8[1] === 0xBB && u8[2] === 0xBF;
+
+    const tryDecode = (enc) => {
+      try { return new TextDecoder(enc, { fatal: false }).decode(u8); }
+      catch { return null; }
+    };
+
+    if (hasUTF8BOM) {
+      const t = tryDecode('utf-8');
+      if (t != null) return { text: t.replace(/^\uFEFF/, ''), encoding: 'utf-8(BOM)' };
+    }
+
+    const utf8 = tryDecode('utf-8');
+    if (utf8 != null) {
+      const repCount = (utf8.match(/\uFFFD/g) || []).length;
+      const ratio = repCount / Math.max(1, utf8.length);
+      if (repCount === 0 || ratio < 0.001) return { text: utf8, encoding: 'utf-8' };
+    }
+
+    const sjis = tryDecode('shift-jis');
+    if (sjis != null) return { text: sjis, encoding: 'shift-jis' };
+
+    return { text: utf8 ?? '', encoding: 'unknown(utf-8 fallback)' };
+  }
+
+  // -------- CSV parse (double-quote aware) --------
+  function parseCSV(text) {
+    const rows = [];
+    let row = [], cur = '', inQ = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      const n = text[i + 1];
+
+      if (c === '"') {
+        if (inQ && n === '"') { cur += '"'; i++; }
+        else { inQ = !inQ; }
+        continue;
+      }
+
+      if (!inQ && (c === ',' || c === '\n' || c === '\r')) {
+        if (c === '\r' && n === '\n') i++;
+        row.push(cur);
+        cur = '';
+        if (c !== ',') { rows.push(row); row = []; }
+        continue;
+      }
+
+      cur += c;
+    }
+    row.push(cur);
+    rows.push(row);
+
+    return rows.filter(r => !(r.length === 1 && r[0].trim() === ''));
+  }
+
+  // 「数字のみ」(±整数/小数を許可) 例: 123, -1, 12.34
+  function isNumOnly(s) {
+    const v = (s ?? '').trim();
+    if (v === '') return false;
+    return /^[-+]?\d+(\.\d+)?$/.test(v);
+  }
+
+  function filterRowsTwoColsNumeric(rows) {
+    const kept = [];
+    for (const r of rows) {
+      if (r.length < 2) continue;
+      const a = (r[0] ?? '').trim();
+      const b = (r[1] ?? '').trim();
+      if (isNumOnly(a) && isNumOnly(b)) kept.push([a, b]);
+    }
+    return kept;
+  }
+
+  // データセットを右に連結（不足行は空セルで保持）
+  function buildCombinedTSV(datasets) {
+    const maxRows = datasets.reduce((m, ds) => Math.max(m, ds.length), 0);
+    const lines = [];
+    for (let i = 0; i < maxRows; i++) {
+      const rowCells = [];
+      for (const ds of datasets) {
+        if (i < ds.length) rowCells.push(ds[i][0], ds[i][1]);
+        else rowCells.push('', '');
+      }
+      lines.push(rowCells.join('\t'));
+    }
+    return lines.join('\n');
+  }
+
+  async function tryCopy(text) {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    out.focus();
+    out.select();
+    return document.execCommand('copy');
+  }
+
+  function updateOutputAndUI() {
+    const tsv = datasets.length ? buildCombinedTSV(datasets) : '';
+    out.value = tsv;
+    copyBtn.disabled = tsv.length === 0;
+
+    const totalCols = datasets.length * 2;
+    const maxRows = datasets.reduce((m, ds) => Math.max(m, ds.length), 0);
+
+    msg.textContent =
+      `データセット数: ${datasets.length}\n` +
+      `出力列数: ${totalCols}列（2列 × ${datasets.length}）\n` +
+      `出力行数: ${maxRows}行（不足分は空セルで保持）` +
+      (lastInfo ? `\n\n直近読み込み:\n${lastInfo}` : '');
+  }
+
+  async function handleFile(file, userGesture) {
+    if (!file.name.toLowerCase().endsWith('.csv')) {
+      msg.textContent = 'CSVファイルを選んでね。';
+      return;
+    }
+
+    const buf = await file.arrayBuffer();
+    const { text, encoding } = decodeWithFallback(buf);
+
+    const rows = parseCSV(text);
+    const kept = filterRowsTwoColsNumeric(rows);
+
+    datasets.push(kept);
+
+    lastInfo =
+      `ファイル: ${file.name}\n` +
+      `推定文字コード: ${encoding}\n` +
+      `総行数: ${rows.length}\n` +
+      `抽出行数(2列&両列数字のみ): ${kept.length}`;
+
+    updateOutputAndUI();
+
+    if (userGesture && out.value.length > 0) {
+      try {
+        const ok = await tryCopy(out.value);
+        msg.textContent += ok ? `\n\nコピー: 成功` : `\n\nコピー: 失敗`;
+      } catch {
+        msg.textContent += `\n\nコピー: ブロック`;
+      }
+    }
+  }
+
+  copyBtn.addEventListener('click', async () => {
+    if (!out.value) return;
+    try {
+      const ok = await tryCopy(out.value);
+      msg.textContent += ok ? '\n手動コピー: 成功' : '\n手動コピー: 失敗（ブラウザ制限の可能性）';
+    } catch {
+      msg.textContent += '\n手動コピー: 失敗（ブラウザ制限の可能性）';
+    }
+  });
+
+  // -------- PWA/Offline UI --------
+  function updateOnlineBadge() {
+    // OFFLINEバッジを “オンライン時は薄く” して分かるように
+    if (navigator.onLine) {
+      offlineBadge.style.opacity = '0.35';
+      offlineBadge.textContent = 'ONLINE';
+      offlineBadge.title = 'オンライン状態';
+    } else {
+      offlineBadge.style.opacity = '1';
+      offlineBadge.textContent = 'OFFLINE';
+      offlineBadge.title = 'オフライン状態';
+    }
+  }
+  window.addEventListener('online', updateOnlineBadge);
+  window.addEventListener('offline', updateOnlineBadge);
+  updateOnlineBadge();
+
+  // -------- Service Worker register --------
+  (async () => {
+    if (!('serviceWorker' in navigator)) return;
+    try {
+      const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
+      // 初回はSWが入っただけで、ページ更新後にオフラインが安定することがある
+      console.log('SW registered', reg);
+    } catch (e) {
+      console.warn('SW register failed', e);
+    }
+  })();
+</script>
+</body>
+</html>
